@@ -173,11 +173,17 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
 
         # Priority MP4
         if streams:
-            mp4_list = {int(st.get('resolutions', 0)): st for st in streams if st.get('url')}
+            mp4_list = {}
+            for st in streams:
+                if st.get('url'):
+                    res_str = str(st.get('resolutions', '')).strip()
+                    res_num = int(res_str) if res_str.isdigit() else 0
+                    mp4_list[res_num] = st
+
             if mp4_list:
                 best_res = sorted(mp4_list.keys(), reverse=True)[0]
                 best_mp4 = mp4_list[best_res]
-                quality = f"{best_res}P"
+                quality = f"{best_res}P" if best_res > 0 else "HD"
                 final_url = best_mp4['url']
                 stream_type = 'mp4'
                 sign_cookie = best_mp4.get('signCookie', '')
