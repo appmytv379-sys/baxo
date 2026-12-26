@@ -5,9 +5,10 @@ import time
 import re
 import os
 import sys
+from urllib.parse import unquote
 
 CONFIG = {
-    'base_domain': 'https://themoviebox.xyz',
+    'base_domain': 'https://movieboxwatch.com', # Updated to match play_api domain
     'jwt_token': '', # Auto-fetched via script
     
     'output_file': os.path.join(os.path.dirname(os.path.abspath(__file__)), 'b_dab.json'),
@@ -28,12 +29,17 @@ CONFIG = {
     }
 }
 
-# Auto-generated API endpoints
+# Auto-generated API endpoints (Fixed double ?subjectId issue)
 CONFIG['api_url'] = "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/filter"
 CONFIG['play_api'] = "https://movieboxwatch.com/wefeed-h5api-bff/subject/play"
 
 # We use a global requests session to persist cookies naturally (like real browsers)
 session = requests.Session()
+
+def clean_token(token):
+    if not token:
+        return ""
+    return unquote(str(token)).strip('"').strip("'")
 
 def get_stealth_headers(token="", base_domain=""):
     headers = {
@@ -47,11 +53,10 @@ def get_stealth_headers(token="", base_domain=""):
         'sec-ch-ua-platform': '"Windows"'
     }
     if token:
-        headers['Authorization'] = f"Bearer {token}"
+        headers['Authorization'] = f"Bearer {clean_token(token)}"
     return headers
 
 def fetch_initial_token_and_cookie():
-    # সরাসরি মুভি ফিল্টার পেজে হিট করলে টোকেন পাওয়ার সম্ভাবনা ১০০%
     url = f"{CONFIG['base_domain']}/web/film?type=/home/movieFilter"
     headers = get_stealth_headers(base_domain=CONFIG['base_domain'])
     
@@ -69,7 +74,7 @@ def fetch_initial_token_and_cookie():
                 token_match = re.search(r'"token"\s*:\s*"([a-zA-Z0-9\.\-_]+)"', match.group(1), re.IGNORECASE)
                 if token_match:
                     token = token_match.group(1)
-        return token
+        return clean_token(token)
     except Exception as e:
         print(f"Error fetching initial token: {e}")
         return ""
@@ -88,7 +93,6 @@ def request_scroll_api(url, payload, token, base_domain):
 
 def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_path):
     if not detail_path:
-        # Generate slug if empty
         detail_path = re.sub(r'[^A-Za-z0-9-]+', '-', title).strip('-').lower()
         if not detail_path: detail_path = "detail"
 
@@ -119,29 +123,48 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
     except Exception:
         pass
 
-    token = session.cookies.get('mb_auth_token') or session.cookies.get('mb_token') or fallback_token
+    token = clean_token(session.cookies.get('mb_auth_token') or session.cookies.get('mb_token') or fallback_token)
 
     play_api_url = f"{CONFIG['play_api']}?subjectId={movie_id}&se={se}&ep={ep}&detailPath={detail_path}&streamSignType=1&supportCodecs%5Bh264%5D=1"
     
+    # Updated headers to match the working browser request
     api_headers = {
-        'accept': 'application/json, text/plain, */*',
+        'accept': 'application/json',
         'accept-language': 'en-US,en;q=0.9',
         'origin': CONFIG['base_domain'],
         'referer': target_url, 
         'sec-fetch-dest': 'empty',
         'sec-fetch-mode': 'cors',
         'sec-fetch-site': 'same-origin',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+        'x-client-info': '{"timezone":"Asia/Dhaka"}',
+        'x-fetc-url': 'h5sec',
+        'x-fetch-thief': 'everyday',
+        'x-no-high-risk-restrict': '1',
+        'x-request-lang': 'en',
+        'x-vip-restrict': '1'
     }
     if token:
         api_headers['authorization'] = f"Bearer {token}"
 
     try:
         play_response = session.get(play_api_url, headers=api_headers, timeout=15, verify=False)
-        if play_response.status_code != 200: return None
+        
+        if play_response.status_code != 200:
+            print(f" [HTTP {play_response.status_code}: {play_response.text[:120]}] ", end="", flush=True)
+            return None
         
         data = play_response.json()
-        if 'data' not in data: return None
+        if 'data' not in data or not data['data']:
+            print(f" [API Msg: {data.get('message')} | Code: {data.get('code')}] ", end="", flush=True)
+            return None
+
+        streams = data['data'].get('streams', [])
+        dash = data['data'].get('dash', [])
+
+        if not streams and not dash:
+            print(f" [Empty Streams | vipLocked: {data['data'].get('vipLocked')}] ", end="", flush=True)
+            return None
 
         final_url = None
         quality = None
@@ -149,8 +172,8 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
         sign_cookie = ''
 
         # Priority MP4
-        if data['data'].get('streams'):
-            mp4_list = {int(st.get('resolutions', 0)): st for st in data['data']['streams'] if st.get('url')}
+        if streams:
+            mp4_list = {int(st.get('resolutions', 0)): st for st in streams if st.get('url')}
             if mp4_list:
                 best_res = sorted(mp4_list.keys(), reverse=True)[0]
                 best_mp4 = mp4_list[best_res]
@@ -160,13 +183,15 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
                 sign_cookie = best_mp4.get('signCookie', '')
         
         # Fallback DASH
-        elif data['data'].get('dash') and data['data']['dash'][0].get('url'):
+        if not final_url and dash and dash[0].get('url'):
             quality = 'DASH'
-            final_url = data['data']['dash'][0]['url']
+            final_url = dash[0]['url']
             stream_type = 'dash'
-            sign_cookie = data['data']['dash'][0].get('signCookie', '')
+            sign_cookie = dash[0].get('signCookie', '')
 
-        if not final_url: return None
+        if not final_url:
+            print(f" [No playable URL | raw: {str(streams)[:100]}] ", end="", flush=True)
+            return None
 
         return {
             'url': final_url,
@@ -176,7 +201,8 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
             'pageDescription': page_description,
             'fullDetailData': full_detail_data
         }
-    except Exception:
+    except Exception as e:
+        print(f" [Exception: {e}] ", end="", flush=True)
         return None
 
 def extract_trailer_url(trailer_data):
@@ -200,7 +226,6 @@ def format_to_desired_json(movie, stream_info, config):
     year = year_match.group(1) if year_match else ''
 
     raw_title = str(movie_data.get('title') or movie_data.get('name') or 'Unknown')
-    # Remove any bracketed words like [Bengali]
     clean_title = re.sub(r'\[.*?\]', '', raw_title).strip()
     clean_title = re.sub(r'\s+', ' ', clean_title)
     
@@ -261,7 +286,6 @@ def format_to_desired_json(movie, stream_info, config):
     }
 
 if __name__ == "__main__":
-    # Disable warnings for unverified HTTPS requests
     requests.packages.urllib3.disable_warnings()
     
     print("====================================================")
@@ -279,7 +303,6 @@ if __name__ == "__main__":
     movies_map = {}
     seen_in_this_run = set()
 
-    # Load existing to avoid skipping, but to refresh links
     if os.path.exists(CONFIG['output_file']):
         try:
             with open(CONFIG['output_file'], 'r', encoding='utf-8') as f:
@@ -300,7 +323,7 @@ if __name__ == "__main__":
         print(f"\n[PAGE {page}] Fetching data... ", flush=True)
         
         payload = {
-            'channelId': 1, # Added channelId as requested by API
+            'channelId': 1,
             'tabId': CONFIG['filter']['tabId'],
             'classify': CONFIG['filter']['classify'],
             'country': CONFIG['filter']['country'],
@@ -317,7 +340,6 @@ if __name__ == "__main__":
             print("[STOP] API Connection issue.", flush=True)
             break
 
-        # Safe extraction of items to avoid 'str' object has no attribute 'get'
         raw_data = response.get('data', {})
         items = []
         if isinstance(raw_data, dict):
@@ -339,7 +361,7 @@ if __name__ == "__main__":
 
         for movie in items:
             if not isinstance(movie, dict):
-                continue # Skip if the item is not a dictionary
+                continue
                 
             mid = str(movie.get('subjectId') or movie.get('id') or '')
             title = movie.get('title') or movie.get('name') or 'Unknown'
@@ -350,7 +372,6 @@ if __name__ == "__main__":
             type_val = str(movie.get('subjectType', 1))
             ep_count = int(movie.get('episodeCount') or movie.get('curEpisode') or movie.get('totalEpisodes') or 1)
 
-            # Filtering out Multi-Episode Series but allowing single episodes
             if type_val == '2':
                 if ep_count > 1:
                     print(f"   ⏭ {title} [Skipping Multi-Episode Series]", flush=True)
@@ -364,7 +385,6 @@ if __name__ == "__main__":
             seen_in_this_run.add(mid)
             processed_this_page += 1
 
-            # Dynamic Season/Episode mapping based on original API data
             se = int(movie.get('season', 0))
             if se <= 0: se = 1 if type_val == '2' else 0
             ep = int(movie.get('curEpisode', 0))
@@ -379,7 +399,6 @@ if __name__ == "__main__":
 
             stream_info = fetch_movie_stream_exact(mid, title, se, ep, CONFIG['jwt_token'], detail_path)
 
-            # Strict skip if no link
             if not stream_info or not stream_info.get('url'):
                 print("[No Link - Skipped]", flush=True)
                 continue
@@ -391,11 +410,9 @@ if __name__ == "__main__":
                 all_movies[idx]['resolution'] = stream_info.get('quality', 'HD')
                 all_movies[idx]['streamType'] = stream_info.get('streamType', 'm3u8')
                 
-                # Refresh Cookie in headers safely
                 if 'headers' not in all_movies[idx]: all_movies[idx]['headers'] = {}
                 all_movies[idx]['headers']['cookie'] = stream_info.get('signCookie', '')
                 
-                # Update Storyline if it was missing
                 if not all_movies[idx].get('storyline') or all_movies[idx]['storyline'] == 'No storyline available.':
                     if stream_info.get('pageDescription'): 
                         all_movies[idx]['storyline'] = stream_info['pageDescription']
@@ -406,12 +423,10 @@ if __name__ == "__main__":
                 movies_map[str(mid)] = len(all_movies) - 1
                 print(f"[Success! {formatted['resolution']}]", flush=True)
 
-        # Anti-Loop Detection
         if processed_this_page == 0:
             print("🛑 [Loop Detected] Server is returning duplicate pages. Ending scrape.", flush=True)
             break
 
-        # Save to file incrementally
         with open(CONFIG['output_file'], 'w', encoding='utf-8') as f:
             json.dump(all_movies, f, ensure_ascii=False, indent=4)
 
