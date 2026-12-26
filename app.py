@@ -29,7 +29,7 @@ CONFIG = {
 }
 
 # Auto-generated API endpoints
-CONFIG['api_url'] = f"{CONFIG['base_domain']}/wefeed-h5api-bff/subject/filter"
+CONFIG['api_url'] = "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/filter"
 CONFIG['play_api'] = f"{CONFIG['base_domain']}/wefeed-h5api-bff/subject/play"
 
 # We use a global requests session to persist cookies naturally (like real browsers)
@@ -51,7 +51,7 @@ def get_stealth_headers(token="", base_domain=""):
     return headers
 
 def fetch_initial_token_and_cookie():
-    # সরাসরি মুভি ফিল্টার পেজে হিট করলে টোকেন পাওয়ার সম্ভাবনা ১০০%
+    # সরাসরি মুভি ফিল্টার পেজে হিট করলে টোকেন পাওয়ার সম্ভাবনা ১০০%
     url = f"{CONFIG['base_domain']}/web/film?type=/home/movieFilter"
     headers = get_stealth_headers(base_domain=CONFIG['base_domain'])
     
