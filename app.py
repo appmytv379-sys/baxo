@@ -30,7 +30,7 @@ CONFIG = {
 
 # Auto-generated API endpoints
 CONFIG['api_url'] = "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/filter"
-CONFIG['play_api'] = "https://movieboxwatch.com/wefeed-h5api-bff/subject/play?subjectId"
+CONFIG['play_api'] = "https://movieboxwatch.com/wefeed-h5api-bff/subject/play"
 
 # We use a global requests session to persist cookies naturally (like real browsers)
 session = requests.Session()
