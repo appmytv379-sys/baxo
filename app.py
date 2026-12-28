@@ -5,7 +5,7 @@ import time
 import re
 import os
 import sys
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 
 CONFIG = {
     'base_domain': 'https://movieboxwatch.com', # Updated to match play_api domain
@@ -31,7 +31,7 @@ CONFIG = {
 
 # Auto-generated API endpoints (Fixed double ?subjectId issue)
 CONFIG['api_url'] = "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/filter"
-CONFIG['play_api'] = "https://movieboxwatch.com/wefeed-h5api-bff/subject/play"
+CONFIG['redirect_api'] = "https://api.tollyboxbd.fun/api/dash/redirect"
 
 # We use a global requests session to persist cookies naturally (like real browsers)
 session = requests.Session()
@@ -92,11 +92,22 @@ def request_scroll_api(url, payload, token, base_domain):
     return None
 
 def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_path):
+    """
+    Keep the original detail-page visit (for storyline/metadata),
+    but do not call the old MovieBox play API.
+
+    Build the Tollybox DASH redirect URL using id, detailPath, se and ep.
+    The same URL is saved as streamUrl and downUrl.
+    """
     if not detail_path:
         detail_path = re.sub(r'[^A-Za-z0-9-]+', '-', title).strip('-').lower()
-        if not detail_path: detail_path = "detail"
+        if not detail_path:
+            detail_path = "detail"
 
-    target_url = f"{CONFIG['base_domain']}/movies/{detail_path}?id={movie_id}&type=/movie/detail&detailSe={se}&detailEp={ep}&lang=en"
+    target_url = (
+        f"{CONFIG['base_domain']}/movies/{detail_path}"
+        f"?id={movie_id}&type=/movie/detail&detailSe={se}&detailEp={ep}&lang=en"
+    )
 
     browser_headers = {
         'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
@@ -112,104 +123,56 @@ def fetch_movie_stream_exact(movie_id, title, se, ep, fallback_token, detail_pat
     full_detail_data = {}
     page_description = ""
 
-    # Visit detail page to extract NEXT_DATA and simulate real user flow
+    # Original detail-page request retained for metadata/storyline.
     try:
-        html_response = session.get(target_url, headers=browser_headers, timeout=15, verify=False)
-        match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html_response.text, re.DOTALL)
+        html_response = session.get(
+            target_url,
+            headers=browser_headers,
+            timeout=15,
+            verify=False
+        )
+        match = re.search(
+            r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+            html_response.text,
+            re.DOTALL
+        )
         if match:
             next_data = json.loads(match.group(1))
-            full_detail_data = next_data.get('props', {}).get('pageProps', {}).get('detail', {})
-            page_description = full_detail_data.get('description', full_detail_data.get('brief', ''))
+            full_detail_data = (
+                next_data.get('props', {})
+                .get('pageProps', {})
+                .get('detail', {})
+            )
+            page_description = full_detail_data.get(
+                'description',
+                full_detail_data.get('brief', '')
+            )
     except Exception:
         pass
 
-    token = clean_token(session.cookies.get('mb_auth_token') or session.cookies.get('mb_token') or fallback_token)
-
-    play_api_url = f"{CONFIG['play_api']}?subjectId={movie_id}&se={se}&ep={ep}&detailPath={detail_path}&streamSignType=1&supportCodecs%5Bh264%5D=1"
-    
-    # Updated headers to match the working browser request
-    api_headers = {
-        'accept': 'application/json',
-        'accept-language': 'en-US,en;q=0.9',
-        'origin': CONFIG['base_domain'],
-        'referer': target_url, 
-        'sec-fetch-dest': 'empty',
-        'sec-fetch-mode': 'cors',
-        'sec-fetch-site': 'same-origin',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-        'x-client-info': '{"timezone":"Asia/Dhaka"}',
-        'x-fetc-url': 'h5sec',
-        'x-fetch-thief': 'everyday',
-        'x-no-high-risk-restrict': '1',
-        'x-request-lang': 'en',
-        'x-vip-restrict': '1'
+    # Construct redirect URL only; no stream-link API request is performed.
+    redirect_params = {
+        'id': str(movie_id),
+        'detailPath': str(detail_path),
+        'se': str(se),
+        'ep': str(ep)
     }
-    if token:
-        api_headers['authorization'] = f"Bearer {token}"
+    redirect_url = (
+        f"{CONFIG['redirect_api']}?"
+        f"{urlencode(redirect_params)}"
+    )
 
-    try:
-        play_response = session.get(play_api_url, headers=api_headers, timeout=15, verify=False)
-        
-        if play_response.status_code != 200:
-            print(f" [HTTP {play_response.status_code}: {play_response.text[:120]}] ", end="", flush=True)
-            return None
-        
-        data = play_response.json()
-        if 'data' not in data or not data['data']:
-            print(f" [API Msg: {data.get('message')} | Code: {data.get('code')}] ", end="", flush=True)
-            return None
+    print(" [DASH Redirect URL] ", end="", flush=True)
 
-        streams = data['data'].get('streams', [])
-        dash = data['data'].get('dash', [])
+    return {
+        'url': redirect_url,
+        'quality': 'HD',
+        'streamType': 'dash',
+        'signCookie': '',
+        'pageDescription': page_description,
+        'fullDetailData': full_detail_data
+    }
 
-        if not streams and not dash:
-            print(f" [Empty Streams | vipLocked: {data['data'].get('vipLocked')}] ", end="", flush=True)
-            return None
-
-        final_url = None
-        quality = None
-        stream_type = 'm3u8'
-        sign_cookie = ''
-
-        # Priority MP4
-        if streams:
-            mp4_list = {}
-            for st in streams:
-                if st.get('url'):
-                    res_str = str(st.get('resolutions', '')).strip()
-                    res_num = int(res_str) if res_str.isdigit() else 0
-                    mp4_list[res_num] = st
-
-            if mp4_list:
-                best_res = sorted(mp4_list.keys(), reverse=True)[0]
-                best_mp4 = mp4_list[best_res]
-                quality = f"{best_res}P" if best_res > 0 else "HD"
-                final_url = best_mp4['url']
-                stream_type = 'mp4'
-                sign_cookie = best_mp4.get('signCookie', '')
-        
-        # Fallback DASH
-        if not final_url and dash and dash[0].get('url'):
-            quality = 'DASH'
-            final_url = dash[0]['url']
-            stream_type = 'dash'
-            sign_cookie = dash[0].get('signCookie', '')
-
-        if not final_url:
-            print(f" [No playable URL | raw: {str(streams)[:100]}] ", end="", flush=True)
-            return None
-
-        return {
-            'url': final_url,
-            'quality': quality or 'HD',
-            'streamType': stream_type,
-            'signCookie': sign_cookie,
-            'pageDescription': page_description,
-            'fullDetailData': full_detail_data
-        }
-    except Exception as e:
-        print(f" [Exception: {e}] ", end="", flush=True)
-        return None
 
 def extract_trailer_url(trailer_data):
     if not trailer_data: return ""
